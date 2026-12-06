@@ -9,7 +9,13 @@ export class Channel {
     this.mediaFolder = options.mediaFolder;
     this.checkpointPath = options.checkpointPath;
     this.probe = options.probe || probeMedia;
+    this.mediaCheck =
+      options.mediaCheck ||
+      ((item) => checkItemIsUsable(item, this.mediaFolder, this.probe));
     this.log = options.log || console;
+    this.checkpointStore = options.checkpointStore || {
+      save: (checkpoint) => this.#saveCheckpointFile(checkpoint),
+    };
     this.index = options.index || 0;
     this.startedAtMs = Date.now() - (options.position || 0) * 1000;
     this.status = 'playing';
@@ -81,7 +87,7 @@ export class Channel {
       if (candidateIndex < 0) continue;
 
       try {
-        const metadata = await checkItemIsUsable(candidate, this.mediaFolder, this.probe);
+        const metadata = await this.mediaCheck(candidate);
         candidate.duration = metadata.duration;
       } catch (error) {
         this.log.error(`Media unavailable: ${candidate.filename}: ${error.message}`);
@@ -180,18 +186,25 @@ export class Channel {
     const state = this.state();
     if (!state.item) return;
 
-    const temporaryPath = `${this.checkpointPath}.${process.pid}.${randomUUID()}.tmp`;
     const checkpoint = {
       filename: state.item.filename,
       position: Math.min(state.position, Math.max(state.item.duration - 0.05, 0)),
     };
 
     try {
+      await this.checkpointStore.save(checkpoint);
+    } catch (error) {
+      this.log.error(`Cannot write playback checkpoint ${this.checkpointPath}: ${error.message}`);
+    }
+  }
+
+  async #saveCheckpointFile(checkpoint) {
+    const temporaryPath = `${this.checkpointPath}.${process.pid}.${randomUUID()}.tmp`;
+    try {
       await fs.mkdir(path.dirname(this.checkpointPath), { recursive: true });
       await fs.writeFile(temporaryPath, `${JSON.stringify(checkpoint, null, 2)}\n`, 'utf8');
       await fs.rename(temporaryPath, this.checkpointPath);
     } catch (error) {
-      this.log.error(`Cannot write playback checkpoint ${this.checkpointPath}: ${error.message}`);
       try {
         await fs.unlink(temporaryPath);
       } catch (cleanupError) {
@@ -199,6 +212,7 @@ export class Channel {
           this.log.error(`Cannot remove temporary checkpoint ${temporaryPath}: ${cleanupError.message}`);
         }
       }
+      throw error;
     }
   }
 }

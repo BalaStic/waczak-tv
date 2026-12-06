@@ -92,6 +92,36 @@ test('advances by the server clock and writes an atomic checkpoint', async (t) =
   assert.ok(checkpoint.position >= 0 && checkpoint.position < 5);
 });
 
+test('keeps media and checkpoint work behind replaceable adapters', async (t) => {
+  const directory = await temporaryDirectory();
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const mediaChecks = [];
+  const checkpoints = [];
+  const mediaPath = path.join(directory, 'a.mp4');
+  await fs.writeFile(mediaPath, 'media');
+  const item = { id: '0', filename: 'a.mp4', path: mediaPath, duration: 5 };
+  const channel = new Channel([item], {
+    mediaFolder: directory,
+    mediaCheck: async (candidate) => {
+      mediaChecks.push(candidate.filename);
+      return { duration: 7 };
+    },
+    checkpointPath: 'unused-checkpoint.json',
+    checkpointStore: {
+      save: async (checkpoint) => checkpoints.push(checkpoint),
+    },
+    log: { error: assert.fail },
+  });
+  const now = channel.startedAtMs + 6000;
+
+  await channel.tick(now);
+
+  assert.deepEqual(mediaChecks, ['a.mp4']);
+  assert.equal(channel.state(now).item.duration, 7);
+  assert.equal(checkpoints.length, 1);
+  assert.equal(checkpoints[0].filename, 'a.mp4');
+});
+
 test('continues playback after a checkpoint failure and saves successfully on a later retry', async (t) => {
   const directory = await temporaryDirectory();
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
