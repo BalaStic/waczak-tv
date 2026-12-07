@@ -88,12 +88,8 @@ export class Channel {
         const metadata = await this.mediaCheck(candidate, { probeDuration: true });
         candidate.duration = metadata.duration;
       } catch (error) {
-        this.log.error(`Media unavailable: ${candidate.filename}: ${error.message}`);
-        this.items.splice(candidateIndex, 1);
-        if (this.items.length === 0) {
-          this.stop(`No playable media remains. ${candidate.filename} is unavailable.`);
-          return false;
-        }
+        const unavailable = this.#removeUnavailable(candidateIndex, error.message);
+        if (!unavailable || this.items.length === 0) return false;
         continue;
       }
 
@@ -106,16 +102,21 @@ export class Channel {
     return false;
   }
 
-  async #recoverUnavailable(unavailableIndex, reason, now) {
-    const wasCurrent = unavailableIndex === this.index;
+  #removeUnavailable(unavailableIndex, reason) {
     const [item] = this.items.splice(unavailableIndex, 1);
-    if (!item) return false;
+    if (!item) return null;
 
     this.log.error(`Media unavailable: ${item.filename}: ${reason}`);
     if (this.items.length === 0) {
       this.stop(`No playable media remains. ${item.filename} is unavailable.`);
-      return false;
     }
+    return item;
+  }
+
+  async #recoverUnavailable(unavailableIndex, reason, now) {
+    const wasCurrent = unavailableIndex === this.index;
+    const item = this.#removeUnavailable(unavailableIndex, reason);
+    if (!item || this.items.length === 0) return false;
 
     if (unavailableIndex < this.index) this.index -= 1;
     if (!wasCurrent) return true;
