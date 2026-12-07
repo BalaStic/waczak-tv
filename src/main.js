@@ -3,12 +3,12 @@ import { fileURLToPath } from 'node:url';
 import { Channel, restorePosition } from './channel.js';
 import { createCheckpointStore } from './checkpoint-store.js';
 import { getConfigPath, loadConfig } from './config.js';
+import { startLifecycle } from './lifecycle.js';
 import { loadMediaSnapshot } from './media.js';
 import { createHttpServer } from './server.js';
 
 const applicationFolder = path.dirname(fileURLToPath(import.meta.url));
 const publicFolder = path.resolve(applicationFolder, '..', 'public');
-const checkpointIntervalMs = 5000;
 const listenPort = Number(process.env.PORT || 4173);
 
 const productionHost = {
@@ -80,41 +80,23 @@ export async function start({ host: hostOverrides = {} } = {}) {
   }
 
   const server = host.createHttpServer({ channels, publicFolder: host.publicFolder });
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(parsedPort, '127.0.0.1', resolve);
+  const lifecycle = await startLifecycle({
+    server,
+    port: parsedPort,
+    channels,
+    process: host.process,
+    setInterval: host.setInterval,
+    clearInterval: host.clearInterval,
+    log: host.log,
   });
 
-  const address = server.address();
-  const url = `http://127.0.0.1:${address.port}/`;
-  host.log.log(`waczak-tv is running at ${url}`);
-  host.log.log('Press Ctrl+C to stop the channel.');
-
-  let checkpointTimer;
-  let shutdownPromise;
-  const flushChannels = async () => {
-    for (const { channel } of channels) {
-      await channel.tick();
-      await channel.writeCheckpoint();
-    }
+  return {
+    server,
+    channels,
+    channel: channels[0]?.channel,
+    shutdown: lifecycle.shutdown,
+    url: lifecycle.url,
   };
-  const shutdown = () => {
-    if (shutdownPromise) return shutdownPromise;
-    shutdownPromise = (async () => {
-      host.clearInterval(checkpointTimer);
-      await flushChannels();
-      await new Promise((resolve) => server.close(resolve));
-      host.log.log('waczak-tv stopped.');
-    })();
-    return shutdownPromise;
-  };
-
-  checkpointTimer = host.setInterval(flushChannels, checkpointIntervalMs);
-  checkpointTimer.unref();
-
-  host.process.once('SIGINT', shutdown);
-  host.process.once('SIGTERM', shutdown);
-  return { server, channels, channel: channels[0]?.channel, shutdown, url };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

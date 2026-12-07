@@ -179,35 +179,6 @@ test('rejects invalid Host ports as PORT errors', async () => {
   }
 });
 
-test('creates an unrefed five-second timer that awaits tick before writing', async (t) => {
-  const fixture = createHost();
-  const events = [];
-  fixture.host.loadConfig = async () => ({
-    dataFolder: path.join('C:\\data'),
-    mediaFolders: [
-      { mediaFolder: 'one', urlPath: 'one' },
-      { mediaFolder: 'two', urlPath: 'two' },
-    ],
-  });
-  fixture.host.createChannel = (items, options) => ({
-    async tick() {
-      events.push(`tick:${options.mediaFolder}`);
-      await Promise.resolve();
-    },
-    async writeCheckpoint() {
-      events.push(`write:${options.mediaFolder}`);
-    },
-  });
-  const runtime = await start({ host: fixture.host });
-  t.after(runtime.shutdown);
-
-  assert.equal(fixture.timers.length, 1);
-  assert.equal(fixture.timers[0].intervalMs, 5000);
-  assert.equal(fixture.timers[0].unrefCalled, true);
-  await fixture.timers[0].callback();
-  assert.deepEqual(events, ['tick:one', 'write:one', 'tick:two', 'write:two']);
-});
-
 test('warns and continues when loading a checkpoint fails', async (t) => {
   const fixture = createHost();
   fixture.host.createCheckpointStore = () => ({
@@ -223,48 +194,3 @@ test('warns and continues when loading a checkpoint fails', async (t) => {
   assert.match(fixture.warnings[0], /Ignoring invalid playback checkpoint .*checkpoint\.json: bad JSON/);
 });
 
-test('shuts down once, flushing checkpoints before closing the server', async () => {
-  const fixture = createHost();
-  const events = [];
-  fixture.host.clearInterval = (timer) => events.push(['clear', timer]);
-  fixture.host.createChannel = () => ({
-    async tick() {
-      events.push(['tick']);
-      await Promise.resolve();
-    },
-    async writeCheckpoint() {
-      events.push(['write']);
-    },
-  });
-  fixture.server.close = (callback) => {
-    events.push(['close']);
-    queueMicrotask(callback);
-  };
-
-  const runtime = await start({ host: fixture.host });
-  const first = runtime.shutdown();
-  const second = runtime.shutdown();
-  assert.equal(first, second);
-  await first;
-  await runtime.shutdown();
-
-  assert.deepEqual(events, [
-    ['clear', fixture.timers[0]],
-    ['tick'],
-    ['write'],
-    ['close'],
-  ]);
-  assert.equal(fixture.logs.at(-1), 'waczak-tv stopped.');
-});
-
-test('registers the shutdown callback for termination signals', async (t) => {
-  const fixture = createHost();
-  const runtime = await start({ host: fixture.host });
-  t.after(runtime.shutdown);
-
-  assert.deepEqual(
-    fixture.signals.map(([signal]) => signal),
-    ['SIGINT', 'SIGTERM'],
-  );
-  assert.ok(fixture.signals.every(([, listener]) => listener === runtime.shutdown));
-});
