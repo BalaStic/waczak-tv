@@ -48,14 +48,13 @@ export class Channel {
     try {
       await this.mediaCheck(current, { probeDuration: false });
     } catch (error) {
-      this.log.error(`Media unavailable: ${current.filename}: ${error.message}`);
-      this.items.splice(this.index, 1);
+      const recovered = await this.#recoverUnavailable(
+        this.index,
+        error.message,
+        now,
+      );
       changed = true;
-      if (this.items.length === 0) {
-        this.stop(`No playable media remains. ${current.filename} is unavailable.`);
-        return;
-      }
-      if (!(await this.#selectNextPlayable(this.index, now, current.filename))) return;
+      if (!recovered) return;
     }
 
     while (this.status === 'playing') {
@@ -107,29 +106,33 @@ export class Channel {
     return false;
   }
 
+  async #recoverUnavailable(unavailableIndex, reason, now) {
+    const wasCurrent = unavailableIndex === this.index;
+    const [item] = this.items.splice(unavailableIndex, 1);
+    if (!item) return false;
+
+    this.log.error(`Media unavailable: ${item.filename}: ${reason}`);
+    if (this.items.length === 0) {
+      this.stop(`No playable media remains. ${item.filename} is unavailable.`);
+      return false;
+    }
+
+    if (unavailableIndex < this.index) this.index -= 1;
+    if (!wasCurrent) return true;
+
+    this.index %= this.items.length;
+    this.startedAtMs = now;
+    return this.#selectNextPlayable(this.index, now, item.filename);
+  }
+
   async markUnavailable(id, reason) {
     if (this.tickInProgress) await this.tickInProgress;
 
     const unavailableIndex = this.items.findIndex((item) => item.id === id);
     if (unavailableIndex < 0) return;
-    const [item] = this.items.splice(unavailableIndex, 1);
-    this.log.error(`Media unavailable: ${item.filename}: ${reason}`);
-
-    if (this.items.length === 0) {
-      this.stop(`No playable media remains. ${item.filename} is unavailable.`);
-      return;
-    }
-
-    if (unavailableIndex < this.index) {
-      this.index -= 1;
-      await this.tick();
-    } else if (unavailableIndex === this.index) {
-      this.index %= this.items.length;
-      this.startedAtMs = Date.now();
-      await this.#selectNextPlayable(this.index, this.startedAtMs, item.filename);
-    } else {
-      await this.tick();
-    }
+    const wasCurrent = unavailableIndex === this.index;
+    if (!(await this.#recoverUnavailable(unavailableIndex, reason, Date.now()))) return;
+    if (!wasCurrent) await this.tick();
     await this.writeCheckpoint();
   }
 

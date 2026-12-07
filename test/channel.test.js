@@ -362,3 +362,68 @@ test('stops with an explicit error when the last file becomes unavailable', asyn
   assert.match(channel.state().error, /No playable media remains/);
   assert.ok(errors.some((message) => message.includes('removed during playback')));
 });
+
+test('recovers from a reported current-item failure through later candidates', async () => {
+  const items = ['a.mp4', 'b.mp4', 'c.mp4'].map((filename, index) => ({
+    id: String(index),
+    filename,
+    path: filename,
+    duration: 10,
+  }));
+  const errors = [];
+  const checkpoints = [];
+  const channel = new Channel(items, {
+    mediaCheck: async (item, options) => {
+      if (options.probeDuration && item.filename === 'b.mp4') {
+        throw new Error('invalid media');
+      }
+      return { duration: 7 };
+    },
+    checkpointStore: {
+      save: async (checkpoint) => checkpoints.push(checkpoint),
+    },
+    log: { error: (message) => errors.push(message) },
+  });
+  const beforeRecovery = Date.now();
+
+  await channel.markUnavailable('0', 'removed during playback');
+
+  const state = channel.state();
+  assert.equal(state.item.filename, 'c.mp4');
+  assert.ok(channel.startedAtMs >= beforeRecovery);
+  assert.deepEqual(channel.items.map((item) => item.filename), ['c.mp4']);
+  assert.ok(errors.some((message) => message.includes('a.mp4: removed during playback')));
+  assert.ok(errors.some((message) => message.includes('b.mp4: invalid media')));
+  assert.equal(checkpoints.length, 1);
+  assert.equal(checkpoints[0].filename, 'c.mp4');
+});
+
+test('preserves the current item when a different Playlist item is reported unavailable', async () => {
+  const items = ['a.mp4', 'b.mp4', 'c.mp4'].map((filename, index) => ({
+    id: String(index),
+    filename,
+    path: filename,
+    duration: 10,
+  }));
+  const checkedItems = [];
+  const errors = [];
+  const channel = new Channel(items, {
+    index: 1,
+    mediaCheck: async (item) => {
+      checkedItems.push(item.filename);
+      return {};
+    },
+    log: { error: (message) => errors.push(message) },
+  });
+  const originalStart = channel.startedAtMs;
+
+  await channel.markUnavailable('0', 'removed before playback');
+  await channel.markUnavailable('2', 'removed after playback');
+
+  assert.equal(channel.state().item.filename, 'b.mp4');
+  assert.equal(channel.index, 0);
+  assert.equal(channel.startedAtMs, originalStart);
+  assert.deepEqual(channel.items.map((item) => item.filename), ['b.mp4']);
+  assert.deepEqual(checkedItems, ['b.mp4', 'b.mp4']);
+  assert.equal(errors.length, 2);
+});
