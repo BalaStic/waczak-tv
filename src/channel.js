@@ -1,7 +1,6 @@
-import fs from 'node:fs/promises';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
 import { compareFilenames, probeMedia, readSafeMediaFile } from './media.js';
+import { createCheckpointStore } from './checkpoint-store.js';
 
 export class Channel {
   constructor(items, options = {}) {
@@ -11,11 +10,14 @@ export class Channel {
     this.probe = options.probe || probeMedia;
     this.mediaCheck =
       options.mediaCheck ||
-      ((item) => checkItemIsUsable(item, this.mediaFolder, this.probe));
+      ((item, checkOptions) =>
+        checkItemIsUsable(item, this.mediaFolder, this.probe, checkOptions));
     this.log = options.log || console;
-    this.checkpointStore = options.checkpointStore || {
-      save: (checkpoint) => this.#saveCheckpointFile(checkpoint),
-    };
+    this.checkpointStore =
+      options.checkpointStore ||
+      (options.checkpointPath
+        ? createCheckpointStore(options.checkpointPath, this.log)
+        : null);
     this.index = options.index || 0;
     this.startedAtMs = Date.now() - (options.position || 0) * 1000;
     this.status = 'playing';
@@ -44,8 +46,7 @@ export class Channel {
     const current = this.items[this.index];
     let changed = false;
     try {
-      const { handle } = await readSafeMediaFile(current, this.mediaFolder);
-      await handle.close();
+      await this.mediaCheck(current, { probeDuration: false });
     } catch (error) {
       this.log.error(`Media unavailable: ${current.filename}: ${error.message}`);
       this.items.splice(this.index, 1);
@@ -87,7 +88,7 @@ export class Channel {
       if (candidateIndex < 0) continue;
 
       try {
-        const metadata = await this.mediaCheck(candidate);
+        const metadata = await this.mediaCheck(candidate, { probeDuration: true });
         candidate.duration = metadata.duration;
       } catch (error) {
         this.log.error(`Media unavailable: ${candidate.filename}: ${error.message}`);
@@ -166,7 +167,7 @@ export class Channel {
   }
 
   async writeCheckpoint() {
-    if (!this.checkpointPath || this.items.length === 0) return;
+    if (!this.checkpointStore || this.items.length === 0) return;
 
     const write = (this.checkpointWriteInProgress || Promise.resolve()).then(() =>
       this.#writeCheckpoint(),
@@ -182,7 +183,7 @@ export class Channel {
   }
 
   async #writeCheckpoint() {
-    if (!this.checkpointPath || this.items.length === 0) return;
+    if (!this.checkpointStore || this.items.length === 0) return;
     const state = this.state();
     if (!state.item) return;
 
@@ -194,42 +195,22 @@ export class Channel {
     try {
       await this.checkpointStore.save(checkpoint);
     } catch (error) {
-      this.log.error(`Cannot write playback checkpoint ${this.checkpointPath}: ${error.message}`);
-    }
-  }
-
-  async #saveCheckpointFile(checkpoint) {
-    const temporaryPath = `${this.checkpointPath}.${process.pid}.${randomUUID()}.tmp`;
-    try {
-      await fs.mkdir(path.dirname(this.checkpointPath), { recursive: true });
-      await fs.writeFile(temporaryPath, `${JSON.stringify(checkpoint, null, 2)}\n`, 'utf8');
-      await fs.rename(temporaryPath, this.checkpointPath);
-    } catch (error) {
-      try {
-        await fs.unlink(temporaryPath);
-      } catch (cleanupError) {
-        if (cleanupError.code !== 'ENOENT') {
-          this.log.error(`Cannot remove temporary checkpoint ${temporaryPath}: ${cleanupError.message}`);
-        }
-      }
-      throw error;
+      const location = this.checkpointPath ? ` ${this.checkpointPath}` : '';
+      this.log.error(`Cannot write playback checkpoint${location}: ${error.message}`);
     }
   }
 }
 
-export async function restorePosition(items, checkpointPath, log = console) {
-  let checkpoint;
-  try {
-    const raw = await fs.readFile(checkpointPath, 'utf8');
-    checkpoint = JSON.parse(raw);
-  } catch (error) {
-    if (error.code === 'ENOENT') return { index: 0, position: 0 };
-    log.warn(`Ignoring invalid playback checkpoint ${checkpointPath}: ${error.message}`);
+export function restorePosition(
+  items,
+  checkpoint,
+  log = console,
+  checkpointLabel = 'playback checkpoint',
+) {
+  if (checkpoint === null || checkpoint === undefined) {
     return { index: 0, position: 0 };
   }
-
   if (
-    checkpoint === null ||
     typeof checkpoint !== 'object' ||
     Array.isArray(checkpoint) ||
     typeof checkpoint.filename !== 'string' ||
@@ -240,7 +221,9 @@ export async function restorePosition(items, checkpointPath, log = console) {
     !Number.isFinite(checkpoint.position) ||
     checkpoint.position < 0
   ) {
-    log.warn(`Ignoring invalid playback checkpoint ${checkpointPath}: expected a filename and non-negative position.`);
+    log.warn(
+      `Ignoring invalid playback checkpoint ${checkpointLabel}: expected a filename and non-negative position.`,
+    );
     return { index: 0, position: 0 };
   }
 
@@ -255,8 +238,13 @@ export async function restorePosition(items, checkpointPath, log = console) {
   return { index: nextIndex >= 0 ? nextIndex : 0, position: 0 };
 }
 
-export async function checkItemIsUsable(item, mediaFolder, probe = probeMedia) {
+export async function checkItemIsUsable(
+  item,
+  mediaFolder,
+  probe = probeMedia,
+  options = {},
+) {
   const { handle } = await readSafeMediaFile(item, mediaFolder);
   await handle.close();
-  return probe(item.path);
+  return options.probeDuration === false ? {} : probe(item.path);
 }

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { Channel, restorePosition } from '../src/channel.js';
+import { createCheckpointStore } from '../src/checkpoint-store.js';
 import { loadMediaSnapshot } from '../src/media.js';
 
 async function temporaryDirectory() {
@@ -13,23 +14,30 @@ async function temporaryDirectory() {
 test('restores valid checkpoints and falls forward for stale positions', async (t) => {
   const directory = await temporaryDirectory();
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const checkpointPath = path.join(directory, 'checkpoint.json');
   const items = [
     { id: '0', filename: 'a.mp4', path: path.join(directory, 'a.mp4'), duration: 10 },
     { id: '1', filename: 'b.mp4', path: path.join(directory, 'b.mp4'), duration: 20 },
   ];
 
-  await fs.writeFile(checkpointPath, JSON.stringify({ filename: 'b.mp4', position: 5 }));
-  assert.deepEqual(await restorePosition(items, checkpointPath), { index: 1, position: 5 });
+  assert.deepEqual(restorePosition(items, { filename: 'b.mp4', position: 5 }), {
+    index: 1,
+    position: 5,
+  });
 
-  await fs.writeFile(checkpointPath, JSON.stringify({ filename: 'a.mp4', position: 10 }));
-  assert.deepEqual(await restorePosition(items, checkpointPath), { index: 1, position: 0 });
+  assert.deepEqual(restorePosition(items, { filename: 'a.mp4', position: 10 }), {
+    index: 1,
+    position: 0,
+  });
 
-  await fs.writeFile(checkpointPath, JSON.stringify({ filename: 'a1.mp4', position: 1 }));
-  assert.deepEqual(await restorePosition(items, checkpointPath), { index: 1, position: 0 });
+  assert.deepEqual(restorePosition(items, { filename: 'a1.mp4', position: 1 }), {
+    index: 1,
+    position: 0,
+  });
 
-  await fs.writeFile(checkpointPath, JSON.stringify({ filename: 'z.mp4', position: 1 }));
-  assert.deepEqual(await restorePosition(items, checkpointPath), { index: 0, position: 0 });
+  assert.deepEqual(restorePosition(items, { filename: 'z.mp4', position: 1 }), {
+    index: 0,
+    position: 0,
+  });
 });
 
 test('starts at the first item when the checkpoint is missing and resumes without downtime', async (t) => {
@@ -41,33 +49,69 @@ test('starts at the first item when the checkpoint is missing and resumes withou
     { id: '1', filename: 'b.mp4', path: '', duration: 20 },
   ];
 
-  const firstRun = await restorePosition(items, checkpointPath);
+  const checkpointStore = createCheckpointStore(checkpointPath);
+  const firstRun = restorePosition(items, await checkpointStore.load());
   assert.deepEqual(firstRun, { index: 0, position: 0 });
   const firstChannel = new Channel(items, firstRun);
   assert.equal(firstChannel.state().item.filename, 'a.mp4');
   assert.ok(firstChannel.state().position < 0.2);
 
   await fs.writeFile(checkpointPath, JSON.stringify({ filename: 'b.mp4', position: 5 }));
-  const restored = await restorePosition(items, checkpointPath);
+  const restored = restorePosition(items, await checkpointStore.load());
   const restartedChannel = new Channel(items, restored);
   const state = restartedChannel.state();
   assert.equal(state.item.filename, 'b.mp4');
   assert.ok(state.position >= 5 && state.position < 5.2);
 });
 
-test('ignores malformed checkpoints and warns about the reason', async (t) => {
+test('ignores malformed loaded checkpoints and warns about the reason', () => {
+  const items = [{ id: '0', filename: 'a.mp4', path: '', duration: 10 }];
+  const warnings = [];
+
+  assert.deepEqual(
+    restorePosition(
+      items,
+      { filename: '../a.mp4', position: 1 },
+      { warn: (message) => warnings.push(message) },
+    ),
+    {
+      index: 0,
+      position: 0,
+    },
+  );
+  assert.equal(warnings.length, 1);
+});
+
+test('loads checkpoints through an injected store before validating resume data', async () => {
+  const items = [
+    { id: '0', filename: 'a.mp4', path: '', duration: 10 },
+    { id: '1', filename: 'b.mp4', path: '', duration: 20 },
+  ];
+  const loads = [];
+  const checkpointStore = {
+    async load() {
+      loads.push(true);
+      return { filename: 'b.mp4', position: 4 };
+    },
+  };
+
+  assert.deepEqual(restorePosition(items, await checkpointStore.load()), {
+    index: 1,
+    position: 4,
+  });
+  assert.deepEqual(loads, [true]);
+});
+
+test('checkpoint store treats missing files as empty and preserves parse failures', async (t) => {
   const directory = await temporaryDirectory();
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const checkpointPath = path.join(directory, 'checkpoint.json');
-  const items = [{ id: '0', filename: 'a.mp4', path: '', duration: 10 }];
-  const warnings = [];
-  await fs.writeFile(checkpointPath, '{broken');
+  const checkpointStore = createCheckpointStore(checkpointPath);
 
-  assert.deepEqual(await restorePosition(items, checkpointPath, { warn: (message) => warnings.push(message) }), {
-    index: 0,
-    position: 0,
-  });
-  assert.equal(warnings.length, 1);
+  assert.equal(await checkpointStore.load(), null);
+
+  await fs.writeFile(checkpointPath, '{broken', 'utf8');
+  await assert.rejects(checkpointStore.load(), SyntaxError);
 });
 
 test('advances by the server clock and writes an atomic checkpoint', async (t) => {
@@ -92,7 +136,7 @@ test('advances by the server clock and writes an atomic checkpoint', async (t) =
   assert.ok(checkpoint.position >= 0 && checkpoint.position < 5);
 });
 
-test('keeps media and checkpoint work behind replaceable adapters', async (t) => {
+test('uses one injected media check for current safety and candidate probing', async (t) => {
   const directory = await temporaryDirectory();
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const mediaChecks = [];
@@ -102,39 +146,48 @@ test('keeps media and checkpoint work behind replaceable adapters', async (t) =>
   const item = { id: '0', filename: 'a.mp4', path: mediaPath, duration: 5 };
   const channel = new Channel([item], {
     mediaFolder: directory,
-    mediaCheck: async (candidate) => {
-      mediaChecks.push(candidate.filename);
+    mediaCheck: async (candidate, mode) => {
+      mediaChecks.push([candidate.filename, mode]);
       return { duration: 7 };
     },
-    checkpointPath: 'unused-checkpoint.json',
     checkpointStore: {
       save: async (checkpoint) => checkpoints.push(checkpoint),
     },
     log: { error: assert.fail },
   });
+  const beforeBoundary = channel.startedAtMs + 1000;
+  await channel.tick(beforeBoundary);
   const now = channel.startedAtMs + 6000;
-
   await channel.tick(now);
 
-  assert.deepEqual(mediaChecks, ['a.mp4']);
+  assert.deepEqual(mediaChecks, [
+    ['a.mp4', { probeDuration: false }],
+    ['a.mp4', { probeDuration: false }],
+    ['a.mp4', { probeDuration: true }],
+  ]);
   assert.equal(channel.state(now).item.duration, 7);
   assert.equal(checkpoints.length, 1);
   assert.equal(checkpoints[0].filename, 'a.mp4');
 });
 
-test('continues playback after a checkpoint failure and saves successfully on a later retry', async (t) => {
+test('logs an injected save failure and retries successfully later', async (t) => {
   const directory = await temporaryDirectory();
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const mediaPath = path.join(directory, 'a.mp4');
   await fs.writeFile(mediaPath, 'media');
-  const checkpointFolder = path.join(directory, 'state');
-  await fs.writeFile(checkpointFolder, 'not a directory');
   const errors = [];
+  const checkpoints = [];
+  let fail = true;
   const channel = new Channel(
     [{ id: '0', filename: 'a.mp4', path: mediaPath, duration: 10 }],
     {
       mediaFolder: directory,
-      checkpointPath: path.join(checkpointFolder, 'checkpoint.json'),
+      checkpointStore: {
+        async save(checkpoint) {
+          if (fail) throw new Error('disk full');
+          checkpoints.push(checkpoint);
+        },
+      },
       log: { error: (message) => errors.push(message) },
     },
   );
@@ -145,14 +198,11 @@ test('continues playback after a checkpoint failure and saves successfully on a 
   assert.equal(errors.length, 1);
   assert.match(errors[0], /Cannot write playback checkpoint/);
 
-  await fs.unlink(checkpointFolder);
-  await fs.mkdir(checkpointFolder);
+  fail = false;
   await channel.writeCheckpoint();
 
-  const checkpoint = JSON.parse(
-    await fs.readFile(path.join(checkpointFolder, 'checkpoint.json'), 'utf8'),
-  );
-  assert.equal(checkpoint.filename, 'a.mp4');
+  assert.equal(checkpoints.length, 1);
+  assert.equal(checkpoints[0].filename, 'a.mp4');
   assert.equal(errors.length, 1);
 });
 
@@ -164,10 +214,15 @@ test('plays the alphabetical playlist by probed duration and wraps at its end', 
     await fs.writeFile(path.join(directory, filename), filename);
   }
 
-  const probe = async (filePath) => ({ duration: durations[path.basename(filePath)] });
+  const probeCalls = [];
+  const probe = async (filePath) => {
+    probeCalls.push(path.basename(filePath));
+    return { duration: durations[path.basename(filePath)] };
+  };
   const items = await loadMediaSnapshot(directory, {
     probe,
   });
+  probeCalls.length = 0;
   const channel = new Channel(items, {
     mediaFolder: directory,
     probe,
@@ -179,10 +234,12 @@ test('plays the alphabetical playlist by probed duration and wraps at its end', 
   await channel.tick(start + 1500);
   assert.equal(channel.state(start + 1500).item.filename, 'a.mp4');
   assert.equal(channel.state(start + 1500).position, 1.5);
+  assert.deepEqual(probeCalls, []);
 
   await channel.tick(start + 2000);
   assert.equal(channel.state(start + 2000).item.filename, 'b.mp4');
   assert.equal(channel.state(start + 2000).position, 0);
+  assert.deepEqual(probeCalls, ['b.mp4']);
 
   await channel.tick(start + 5000);
   assert.equal(channel.state(start + 5000).item.filename, 'c.mp4');

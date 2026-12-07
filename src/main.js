@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Channel, restorePosition } from './channel.js';
+import { createCheckpointStore } from './checkpoint-store.js';
 import { getConfigPath, loadConfig } from './config.js';
 import { loadMediaSnapshot } from './media.js';
 import { createHttpServer } from './server.js';
@@ -24,10 +25,18 @@ export async function start() {
 
     const checkpointName = folder.urlPath ? `checkpoint-${folder.urlPath}.json` : 'checkpoint.json';
     const checkpointPath = path.join(config.dataFolder, checkpointName);
-    const restored = await restorePosition(items, checkpointPath);
+    const checkpointStore = createCheckpointStore(checkpointPath);
+    let checkpoint = null;
+    try {
+      checkpoint = await checkpointStore.load();
+    } catch (error) {
+      console.warn(`Ignoring invalid playback checkpoint ${checkpointPath}: ${error.message}`);
+    }
+    const restored = restorePosition(items, checkpoint, console, checkpointPath);
     const channel = new Channel(items, {
       mediaFolder: folder.mediaFolder,
       checkpointPath,
+      checkpointStore,
       index: restored.index,
       position: restored.position,
     });
