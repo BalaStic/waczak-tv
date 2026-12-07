@@ -20,10 +20,13 @@ export function getConfigPath(env = process.env) {
   return path.join(applicationRoot, 'config.json');
 }
 
-export async function loadConfig(configPath = getConfigPath()) {
+export async function loadConfig(
+  configPath = getConfigPath(),
+  { fs: hostFs = fs, env = process.env, homedir = os.homedir } = {},
+) {
   let raw;
   try {
-    raw = await fs.readFile(configPath, 'utf8');
+    raw = await hostFs.readFile(configPath, 'utf8');
   } catch (error) {
     if (error.code === 'ENOENT') {
       throw new StartupError(
@@ -111,12 +114,12 @@ export async function loadConfig(configPath = getConfigPath()) {
     const mediaFolder = path.resolve(path.dirname(configPath), entry.mediaFolder.trim());
     let canonicalFolder;
     try {
-      canonicalFolder = await fs.realpath(mediaFolder);
-      const folderStat = await fs.stat(canonicalFolder);
+      canonicalFolder = await hostFs.realpath(mediaFolder);
+      const folderStat = await hostFs.stat(canonicalFolder);
       if (!folderStat.isDirectory()) {
         throw new Error('the configured path is not a directory');
       }
-      await fs.readdir(canonicalFolder);
+      await hostFs.readdir(canonicalFolder);
     } catch (error) {
       throw new StartupError(
         `Configured media folder cannot be used: ${mediaFolder} (${error.message}). Check that it exists and that you have read permission.`,
@@ -132,7 +135,7 @@ export async function loadConfig(configPath = getConfigPath()) {
     mediaFolders,
     ...(isLegacyConfig ? { mediaFolder: mediaFolders[0].mediaFolder } : {}),
     dataFolder: path.join(
-      process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
+      env.LOCALAPPDATA || path.join(homedir(), 'AppData', 'Local'),
       'waczak-tv',
     ),
   };
