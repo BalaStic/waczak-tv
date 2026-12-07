@@ -11,52 +11,75 @@ const publicFolder = path.resolve(applicationFolder, '..', 'public');
 const checkpointIntervalMs = 5000;
 const listenPort = Number(process.env.PORT || 4173);
 
-export async function start() {
-  const configPath = getConfigPath();
-  const config = await loadConfig(configPath);
+const productionHost = {
+  path,
+  process,
+  log: console,
+  port: listenPort,
+  publicFolder,
+  setInterval,
+  clearInterval,
+  getConfigPath,
+  loadConfig,
+  loadMediaSnapshot,
+  createCheckpointStore,
+  restorePosition,
+  createChannel: (items, options) => new Channel(items, options),
+  createHttpServer,
+};
+
+export async function start({ host: hostOverrides = {} } = {}) {
+  const host = { ...productionHost, ...hostOverrides };
+  const configPath = host.getConfigPath(host.process.env);
+  const config = await host.loadConfig(configPath, { env: host.process.env });
 
   const channels = [];
   for (const folder of config.mediaFolders) {
-    const items = await loadMediaSnapshot(folder.mediaFolder, {
+    const items = await host.loadMediaSnapshot(folder.mediaFolder, {
       onUnavailable(filename, reason) {
-        console.error(`Skipping ${filename}: ${reason}`);
+        host.log.error(`Skipping ${filename}: ${reason}`);
       },
     });
 
     const checkpointName = folder.urlPath ? `checkpoint-${folder.urlPath}.json` : 'checkpoint.json';
-    const checkpointPath = path.join(config.dataFolder, checkpointName);
-    const checkpointStore = createCheckpointStore(checkpointPath);
+    const checkpointPath = host.path.join(config.dataFolder, checkpointName);
+    const checkpointStore = host.createCheckpointStore(checkpointPath, host.log);
     let checkpoint = null;
     try {
       checkpoint = await checkpointStore.load();
     } catch (error) {
-      console.warn(`Ignoring invalid playback checkpoint ${checkpointPath}: ${error.message}`);
+      host.log.warn(`Ignoring invalid playback checkpoint ${checkpointPath}: ${error.message}`);
     }
-    const restored = restorePosition(items, checkpoint, console, checkpointPath);
-    const channel = new Channel(items, {
+    const restored = host.restorePosition(items, checkpoint, host.log, checkpointPath);
+    const channel = host.createChannel(items, {
       mediaFolder: folder.mediaFolder,
       checkpointPath,
       checkpointStore,
+      log: host.log,
       index: restored.index,
       position: restored.position,
     });
 
     const route = folder.urlPath ? ` at /${folder.urlPath}` : '';
-    console.log(`Loaded ${items.length} playable video file(s) from ${folder.mediaFolder}${route}.`);
+    host.log.log(
+      `Loaded ${items.length} playable video file(s) from ${folder.mediaFolder}${route}.`,
+    );
     if (restored.position > 0) {
-      console.log(
+      host.log.log(
         `Resuming ${items[restored.index].filename} at ${restored.position.toFixed(1)} seconds${route}.`,
       );
     }
     channels.push({ ...folder, channel });
   }
 
-  const parsedPort = listenPort;
+  const parsedPort = host.port;
   if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
-    throw new Error(`Invalid PORT value: ${process.env.PORT}. Use a port from 0 to 65535.`);
+    throw new Error(
+      `Invalid PORT value: ${host.process.env.PORT}. Use a port from 0 to 65535.`,
+    );
   }
 
-  const server = createHttpServer({ channels, publicFolder });
+  const server = host.createHttpServer({ channels, publicFolder: host.publicFolder });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(parsedPort, '127.0.0.1', resolve);
@@ -64,32 +87,33 @@ export async function start() {
 
   const address = server.address();
   const url = `http://127.0.0.1:${address.port}/`;
-  console.log(`waczak-tv is running at ${url}`);
-  console.log('Press Ctrl+C to stop the channel.');
+  host.log.log(`waczak-tv is running at ${url}`);
+  host.log.log('Press Ctrl+C to stop the channel.');
 
-  let stopping = false;
-  const shutdown = async () => {
-    if (stopping) return;
-    stopping = true;
-    clearInterval(checkpointTimer);
+  let checkpointTimer;
+  let shutdownPromise;
+  const flushChannels = async () => {
     for (const { channel } of channels) {
       await channel.tick();
       await channel.writeCheckpoint();
     }
-    await new Promise((resolve) => server.close(resolve));
-    console.log('waczak-tv stopped.');
+  };
+  const shutdown = () => {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      host.clearInterval(checkpointTimer);
+      await flushChannels();
+      await new Promise((resolve) => server.close(resolve));
+      host.log.log('waczak-tv stopped.');
+    })();
+    return shutdownPromise;
   };
 
-  const checkpointTimer = setInterval(async () => {
-    for (const { channel } of channels) {
-      await channel.tick();
-      await channel.writeCheckpoint();
-    }
-  }, checkpointIntervalMs);
+  checkpointTimer = host.setInterval(flushChannels, checkpointIntervalMs);
   checkpointTimer.unref();
 
-  process.once('SIGINT', shutdown);
-  process.once('SIGTERM', shutdown);
+  host.process.once('SIGINT', shutdown);
+  host.process.once('SIGTERM', shutdown);
   return { server, channels, channel: channels[0]?.channel, shutdown, url };
 }
 
