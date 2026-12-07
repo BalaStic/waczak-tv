@@ -55,11 +55,7 @@ export class Channel {
         this.stop(`No playable media remains. ${current.filename} is unavailable.`);
         return;
       }
-      const candidates = [
-        ...this.items.slice(this.index),
-        ...this.items.slice(0, this.index),
-      ];
-      if (!(await this.#selectNextPlayable(candidates, now, current.filename))) return;
+      if (!(await this.#selectNextPlayable(this.index, now, current.filename))) return;
     }
 
     while (this.status === 'playing') {
@@ -75,14 +71,16 @@ export class Channel {
 
   async advance(boundary) {
     const previousItem = this.items[this.index];
-    const candidates = [
-      ...this.items.slice(this.index + 1),
-      ...this.items.slice(0, this.index + 1),
-    ];
-    await this.#selectNextPlayable(candidates, boundary, previousItem.filename);
+    const startIndex = (this.index + 1) % this.items.length;
+    await this.#selectNextPlayable(startIndex, boundary, previousItem.filename);
   }
 
-  async #selectNextPlayable(candidates, boundary, previousFilename) {
+  async #selectNextPlayable(startIndex, boundary, previousFilename) {
+    const candidates = [
+      ...this.items.slice(startIndex),
+      ...this.items.slice(0, startIndex),
+    ];
+
     for (const candidate of candidates) {
       const candidateIndex = this.items.indexOf(candidate);
       if (candidateIndex < 0) continue;
@@ -128,11 +126,7 @@ export class Channel {
     } else if (unavailableIndex === this.index) {
       this.index %= this.items.length;
       this.startedAtMs = Date.now();
-      const candidates = [
-        ...this.items.slice(this.index),
-        ...this.items.slice(0, this.index),
-      ];
-      await this.#selectNextPlayable(candidates, this.startedAtMs, item.filename);
+      await this.#selectNextPlayable(this.index, this.startedAtMs, item.filename);
     } else {
       await this.tick();
     }
